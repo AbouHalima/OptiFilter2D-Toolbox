@@ -1,0 +1,95 @@
+function T_opt = optimize2D_Transform(K0, W0)
+% =========================================================================
+% OPTIMIZE2D_TRANSFORM
+% Finds the optimal similarity transformation matrix T to minimize noise
+% using Cholesky factorization and Lie-Group orthogonal rotations.
+% Inputs: K0 (Controllability Gramian), W0 (Observability Gramian)
+% Output: T_opt (Optimal Transformation Matrix)
+% =========================================================================
+
+    n = size(K0, 1);
+    
+    % Dynamic Regularization for Cholesky Factorization
+    K0_stable = (K0 + K0') / 2; 
+    success = false; 
+    reg_factor = 1e-12; 
+    
+    while ~success && reg_factor < 1e-3
+        try
+            T0 = chol(K0_stable, 'lower'); 
+            success = true;
+        catch
+            K0_stable = K0_stable + eye(n) * max(diag(K0_stable)) * reg_factor;
+            reg_factor = reg_factor * 10; 
+        end
+    end
+    
+    % Fallback to Eigenvalue decomposition if Cholesky fails
+    if ~success
+        [V, D] = eig(K0_stable); 
+        d = diag(D); 
+        d(d < 1e-12) = 1e-12; 
+        T0 = V * diag(sqrt(d));
+    end
+    
+    % Optimization Setup
+    num_x = n * (n - 1); 
+    num_s = n * (n - 1) / 2;
+    rng(42); % Ensure reproducibility
+    v0 = [0.01 * rand(num_x, 1); zeros(num_s, 1)];
+    
+    opts = optimoptions('fmincon', 'Algorithm', 'sqp', 'Display', 'off');
+    
+    v_opt = fmincon(@(v) internal_gain(v, n, T0, W0), v0, [], [], [], [], ...
+                    [-0.999*ones(num_x,1); -inf*ones(num_s,1)], ...
+                    [ 0.999*ones(num_x,1);  inf*ones(num_s,1)], ...
+                    @(v) internal_cons(v, n), opts);
+                    
+    [~, T_opt] = internal_gain(v_opt, n, T0, W0);
+end
+
+% --- Local Functions for Optimization ---
+
+function [G, T] = internal_gain(v, n, T0, W0)
+    nx = n * (n - 1); 
+    x = reshape(v(1:nx), [n, n-1]); 
+    s = v(nx+1:end);
+    
+    % Construct Orthogonal Rotation Matrix R (Lie Group)
+    S = zeros(n); 
+    idx = 1;
+    for i = 1:n
+        for j = i+1:n
+            S(i,j) = s(idx); 
+            S(j,i) = -s(idx); 
+            idx = idx + 1;
+        end
+    end
+    R = expm(S); 
+    
+    % Construct the T1 inverse matrix structure
+    T1_inv = zeros(n);
+    for i = 1:n
+        sq = sum(x(i,:).^2);
+        if sq >= 1
+            G = 1e12; T = eye(n); return; 
+        end
+        T1_inv(i,1) = sqrt(1-sq); 
+        T1_inv(i,2:n) = x(i,:);
+    end
+    
+    try
+        T = T0 * R / T1_inv; 
+        G = trace(T' * W0 * T);
+    catch
+        G = 1e12; 
+        T = eye(n);
+    end
+end
+
+function [c, ceq] = internal_cons(v, n)
+    % Constraint for L2-scaling
+    x = reshape(v(1:n*(n-1)), [n, n-1]);
+    c = sum(x.^2, 2) - 0.9999; 
+    ceq = [];
+end
